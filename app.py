@@ -5,9 +5,11 @@
 تطبيق Flask واحد + SQLite. كل حاجة في ملف واحد عشان يسهل نشره.
 """
 
+import base64
 import hashlib
 import hmac
 import html
+import io
 import os
 import re
 import secrets
@@ -15,14 +17,26 @@ import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 
-from flask import Flask, g, jsonify, redirect, request
+from flask import Flask, g, jsonify, redirect, request, send_file
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("DATA_DIR") or os.path.join(APP_DIR, "data")
 os.makedirs(DATA_DIR, exist_ok=True)
 DB_PATH = os.environ.get("DB_PATH") or os.path.join(DATA_DIR, "kan_hena.db")
+PHOTO_DIR = os.path.join(DATA_DIR, "photos")
+os.makedirs(PHOTO_DIR, exist_ok=True)
 
-MAX_TEXT = 300
+VOICE_DIR = os.path.join(DATA_DIR, "voices")
+os.makedirs(VOICE_DIR, exist_ok=True)
+
+MAX_VOICE_BYTES = 3 * 1024 * 1024
+MAX_SONG_URL = 500
+
+MAX_PHOTO_BYTES = 6 * 1024 * 1024   # أقصى حجم للصورة بعد فك الترميز
+PHOTO_MAX_SIDE = 1200
+PHOTO_QUALITY = 80
+
+MAX_TEXT = 5000
 MIN_TEXT = 3
 MAX_PER_HOUR = 6
 MAX_PER_DAY = 25
@@ -132,6 +146,7 @@ OWNER_PASSWORD = os.environ.get("OWNER_PASSWORD", "rawan2026")
 OWNER_COOKIE = "kan_owner"
 
 app.config["JSON_AS_ASCII"] = False
+app.config["MAX_CONTENT_LENGTH"] = 9 * 1024 * 1024
 app.json.ensure_ascii = False
 
 
@@ -147,6 +162,12 @@ CREATE TABLE IF NOT EXISTS memories (
     created_at TEXT NOT NULL,
     author TEXT NOT NULL DEFAULT '',
     anon INTEGER NOT NULL DEFAULT 1,
+    photo TEXT NOT NULL DEFAULT '',
+    song_url TEXT NOT NULL DEFAULT '',
+    song_platform TEXT NOT NULL DEFAULT '',
+    song_embed TEXT NOT NULL DEFAULT '',
+    voice TEXT NOT NULL DEFAULT '',
+    voice_mime TEXT NOT NULL DEFAULT '',
     ip_hash TEXT NOT NULL,
     reports INTEGER NOT NULL DEFAULT 0,
     hidden INTEGER NOT NULL DEFAULT 0
@@ -194,6 +215,16 @@ def init_db() -> None:
         conn.execute("ALTER TABLE memories ADD COLUMN author TEXT NOT NULL DEFAULT ''")
     if "anon" not in cols:
         conn.execute("ALTER TABLE memories ADD COLUMN anon INTEGER NOT NULL DEFAULT 1")
+    for col, ddl in (
+        ("photo", "TEXT NOT NULL DEFAULT ''"),
+        ("song_url", "TEXT NOT NULL DEFAULT ''"),
+        ("song_platform", "TEXT NOT NULL DEFAULT ''"),
+        ("song_embed", "TEXT NOT NULL DEFAULT ''"),
+        ("voice", "TEXT NOT NULL DEFAULT ''"),
+        ("voice_mime", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if col not in cols:
+            conn.execute("ALTER TABLE memories ADD COLUMN %s %s" % (col, ddl))
     row = conn.execute("SELECT value FROM meta WHERE key='salt'").fetchone()
     if row is None:
         conn.execute("INSERT INTO meta(key, value) VALUES('salt', ?)", (secrets.token_hex(16),))
@@ -242,6 +273,126 @@ def round_coord(value: float, lo: float, hi: float) -> float:
     return round(value, COORD_DECIMALS)
 
 
+def save_photo(memory_id: int, data_url: str) -> str:
+    """يحوّل الصورة لجي بي جي صغيرة من غير أي بيانات مخفية، ويحفظها جنب قاعدة البيانات."""
+    if not data_url:
+        return ""
+    if not isinstance(data_url, str) or not data_url.startswith("data:image/"):
+        raise ValueError("bad photo")
+    try:
+        _head, b64 = data_url.split(",", 1)
+        raw = base64.b64decode(b64, validate=False)
+    except Exception:
+        raise ValueError("bad photo")
+    if len(raw) > MAX_PHOTO_BYTES:
+        raise ValueError("too big")
+
+    from PIL import Image
+
+    img = Image.open(io.BytesIO(raw))
+    img.load()
+    img = img.convert("RGB")
+    img.thumbnail((PHOTO_MAX_SIDE, PHOTO_MAX_SIDE))
+    name = "%d.jpg" % memory_id
+    img.save(os.path.join(PHOTO_DIR, name), "JPEG", quality=PHOTO_QUALITY, optimize=True)
+    return name
+
+
+SONG_PLATFORMS = {
+    "youtube": ("يوتيوب", "🎬"),
+    "spotify": ("سبوتيفاي", "🎧"),
+    "anghami": ("أنغامي", "🎶"),
+    "soundcloud": ("ساوند كلاود", "☁️"),
+}
+
+
+def parse_song(raw: str):
+    """بيرجّع (platform, canonical_url, embed_url) أو None لو اللينك مش من المنصات المسموحة."""
+    from urllib.parse import urlparse, parse_qs, quote
+
+    raw = (raw or "").strip()
+    if not raw or len(raw) > MAX_SONG_URL:
+        return None
+    if "://" not in raw:
+        raw = "https://" + raw
+    try:
+        u = urlparse(raw)
+    except Exception:
+        return None
+    host = (u.netloc or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+
+    if host in ("youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"):
+        if host == "youtu.be":
+            vid = u.path.strip("/").split("/")[0]
+        else:
+            vid = (parse_qs(u.query).get("v") or [None])[0]
+            if not vid and u.path.startswith("/shorts/"):
+                vid = u.path.split("/")[2]
+        if not vid or len(vid) > 20:
+            return None
+        return ("youtube", "https://www.youtube.com/watch?v=" + vid,
+                "https://www.youtube.com/embed/" + vid)
+
+    if host == "open.spotify.com":
+        parts = [p for p in u.path.split("/") if p]
+        if len(parts) >= 2 and parts[0] in ("track", "album", "playlist", "episode"):
+            return ("spotify", "https://open.spotify.com/%s/%s" % (parts[0], parts[1]),
+                    "https://open.spotify.com/embed/%s/%s" % (parts[0], parts[1]))
+        return None
+
+    if host == "anghami.com" or host.endswith(".anghami.com"):
+        return ("anghami", raw, "")
+
+    if host == "soundcloud.com" or host.endswith(".soundcloud.com"):
+        embed = ("https://w.soundcloud.com/player/?url=" + quote(raw, safe="")
+                 + "&color=%23C05F3C&hide_related=true&show_comments=false&show_teaser=false")
+        return ("soundcloud", raw, embed)
+
+    return None
+
+
+def save_voice(memory_id: int, data_url: str):
+    """يحفظ التسجيل الصوتي زي ما هو (خفيف أصلاً من المتصفح) ويرجّع (الاسم، النوع)."""
+    if not data_url:
+        return ("", "")
+    if not isinstance(data_url, str) or not data_url.startswith("data:audio/"):
+        raise ValueError("bad voice")
+    try:
+        head, b64 = data_url.split(",", 1)
+        mime = head[5:].split(";")[0].strip().lower() or "audio/webm"
+        raw = base64.b64decode(b64, validate=False)
+    except Exception:
+        raise ValueError("bad voice")
+    if len(raw) > MAX_VOICE_BYTES:
+        raise ValueError("too big")
+    ext = {"audio/webm": "webm", "audio/ogg": "ogg", "audio/mp4": "m4a",
+           "audio/mpeg": "mp3", "audio/aac": "aac", "audio/wav": "wav"}.get(mime, "webm")
+    name = "%d.%s" % (memory_id, ext)
+    with open(os.path.join(VOICE_DIR, name), "wb") as fh:
+        fh.write(raw)
+    return (name, mime)
+
+
+def drop_file(directory: str, name: str) -> None:
+    if not name:
+        return
+    try:
+        os.remove(os.path.join(directory, name))
+    except OSError:
+        pass
+
+
+def drop_photo(name: str) -> None:
+    if not name:
+        return
+    try:
+        os.remove(os.path.join(PHOTO_DIR, name))
+    except OSError:
+        pass
+
+
 def memory_json(row) -> dict:
     kind_label, kind_emoji = KINDS.get(row["kind"], ("حكاية", "✨"))
     mood_label, mood_emoji, mood_color = MOODS.get(row["mood"], ("حاسة", "🤍", "#C4633F"))
@@ -260,6 +411,11 @@ def memory_json(row) -> dict:
         "created_at": row["created_at"],
         "author": row["author"] or "",
         "anon": bool(row["anon"]),
+        "photo_url": ("/photo/%d" % row["id"]) if row["photo"] else "",
+        "song_url": row["song_url"] or "",
+        "song_platform": row["song_platform"] or "",
+        "song_embed": row["song_embed"] or "",
+        "voice_url": ("/voice/%d" % row["id"]) if row["voice"] else "",
     }
 
 
@@ -316,6 +472,13 @@ def api_add_memory():
     if not is_clean(text):
         return jsonify({"error": "معلش، الكلام ده مش هينفع ينزل على الخريطة. جرّب تكتبه بطريقة تانية 🤍"}), 400
 
+    song = None
+    raw_song = str(data.get("song", "") or "").strip()
+    if raw_song:
+        song = parse_song(raw_song)
+        if song is None:
+            return jsonify({"error": "اللينك ده مش من يوتيوب ولا سبوتيفاي ولا أنغامي ولا ساوند كلاود 🤍 جرّب لينك من دول."}), 400
+
     anon = data.get("anon", True)
     anon = True if anon is None else bool(anon)
     author = re.sub(r"\s+", " ", str(data.get("author", ""))).strip()
@@ -347,7 +510,44 @@ def api_add_memory():
     if secrets.randbelow(20) == 0:
         cleanup_rate()
 
-    row = conn.execute("SELECT * FROM memories WHERE id=?", (cur.lastrowid,)).fetchone()
+    memory_id = cur.lastrowid
+    photo_name = ""
+    if data.get("photo"):
+        try:
+            photo_name = save_photo(memory_id, str(data.get("photo")))
+        except ValueError as exc:
+            conn.execute("DELETE FROM memories WHERE id=?", (memory_id,))
+            conn.commit()
+            if str(exc) == "too big":
+                return jsonify({"error": "الصورة كبيرة أوي 🤍 جرّبي صورة أصغر من كده."}), 400
+            return jsonify({"error": "مش عارفين نقرا الصورة دي. جرّبي صورة تانية."}), 400
+        except Exception:
+            conn.execute("DELETE FROM memories WHERE id=?", (memory_id,))
+            conn.commit()
+            return jsonify({"error": "الصورة مش راضية تتحفظ. جرّبي تاني."}), 400
+        conn.execute("UPDATE memories SET photo=? WHERE id=?", (photo_name, memory_id))
+        conn.commit()
+
+    if song is not None:
+        conn.execute("UPDATE memories SET song_url=?, song_platform=?, song_embed=? WHERE id=?",
+                     (song[1], song[0], song[2], memory_id))
+        conn.commit()
+
+    if data.get("voice"):
+        try:
+            voice_name, voice_mime = save_voice(memory_id, str(data.get("voice")))
+        except ValueError as exc:
+            conn.execute("DELETE FROM memories WHERE id=?", (memory_id,))
+            conn.commit()
+            drop_photo(photo_name)
+            if str(exc) == "too big":
+                return jsonify({"error": "التسجيل طويل شوية 🤍 خلّيه أقل من ٣٠ ثانية."}), 400
+            return jsonify({"error": "التسجيل مش راضي يتحفظ. جرّبي تاني."}), 400
+        conn.execute("UPDATE memories SET voice=?, voice_mime=? WHERE id=?",
+                     (voice_name, voice_mime, memory_id))
+        conn.commit()
+
+    row = conn.execute("SELECT * FROM memories WHERE id=?", (memory_id,)).fetchone()
     return jsonify({"ok": True, "memory": memory_json(row)}), 201
 
 
@@ -371,6 +571,28 @@ def api_report(memory_id: int):
     return jsonify({"ok": True, "message": "وصلتنا. شكرًا إنك ساعدتنا نخلي المكان نضيف 🤍"})
 
 
+@app.get("/photo/<int:memory_id>")
+def photo(memory_id: int):
+    row = db().execute("SELECT photo, hidden FROM memories WHERE id=?", (memory_id,)).fetchone()
+    if row is None or row["hidden"] or not row["photo"]:
+        return jsonify({"error": "مفيش صورة هنا."}), 404
+    path = os.path.join(PHOTO_DIR, row["photo"])
+    if not os.path.exists(path):
+        return jsonify({"error": "مفيش صورة هنا."}), 404
+    return send_file(path, mimetype="image/jpeg", max_age=86400, conditional=True)
+
+
+@app.get("/voice/<int:memory_id>")
+def voice(memory_id: int):
+    row = db().execute("SELECT voice, voice_mime, hidden FROM memories WHERE id=?", (memory_id,)).fetchone()
+    if row is None or row["hidden"] or not row["voice"]:
+        return jsonify({"error": "مفيش تسجيل هنا."}), 404
+    path = os.path.join(VOICE_DIR, row["voice"])
+    if not os.path.exists(path):
+        return jsonify({"error": "مفيش تسجيل هنا."}), 404
+    return send_file(path, mimetype=row["voice_mime"] or "audio/webm", max_age=86400, conditional=True)
+
+
 @app.get("/api/stats")
 def api_stats():
     row = db().execute("SELECT COUNT(*) AS n FROM memories WHERE hidden=0").fetchone()
@@ -388,6 +610,11 @@ def favicon():
         "</svg>"
     )
     return svg, 200, {"Content-Type": "image/svg+xml", "Cache-Control": "public, max-age=86400"}
+
+
+@app.errorhandler(413)
+def too_large(_err):
+    return jsonify({"error": "الصورة كبيرة أوي 🤍 جرّبي صورة أصغر من كده."}), 413
 
 
 @app.get("/healthz")
@@ -425,6 +652,9 @@ OWNER_PAGE = r"""<!DOCTYPE html>
   .row{border-top:1px solid var(--line);padding:12px 0;display:flex;gap:12px;align-items:flex-start}
   .row:first-of-type{border-top:0;padding-top:0}
   .row .body{flex:1;min-width:0}
+  .thumb{flex:0 0 auto;width:64px;height:64px;border-radius:14px;overflow:hidden;
+    border:1px solid var(--line);display:block}
+  .thumb img{width:100%;height:100%;object-fit:cover;display:block}
   .row .txt{margin:0 0 4px;font-size:15px;word-break:break-word}
   .meta{font-size:11.5px;color:var(--ink-soft)}
   .flag{color:#A44E2F;font-weight:800}
@@ -468,142 +698,7 @@ OWNER_PAGE = r"""<!DOCTYPE html>
 </html>
 """
 
-# ---------------------------------------------------------------- كلام الصفحة
-DEFAULT_COPY = {
-    "tagline": "حكايات على الخريطة",
-    "intro": [
-        "خريطة مش بتاعة أماكن… خريطة بتاعة حكايات.",
-        "كل حتة في البلد دي شافت حاجة: أول مرة تركب المترو لوحده، أول لقمة كشري بعد يوم طويل، ضحكة على السلم، دمعة في المحطة، كلمة حد قالها ومشيت.",
-        "هنا بتحط حكايتك على المكان اللي حصلت فيه، وتقرا حكايات اللي عدّوا قبلك. عشان تعرف إنك مش أول واحد حصل له حاجة في المكان ده.",
-        "دوس على الخريطة في أي حتة، اكتب سطرين، وخلاص 🤍",
-    ],
-}
 
-
-def get_meta(key: str, default: str = "") -> str:
-    row = db().execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
-    return row["value"] if row else default
-
-
-def set_meta(key: str, value: str) -> None:
-    conn = db()
-    conn.execute(
-        "INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        (key, value),
-    )
-    conn.commit()
-
-
-def site_copy() -> dict:
-    tagline = get_meta("tagline", "").strip() or DEFAULT_COPY["tagline"]
-    raw = get_meta("intro", "")
-    intro = [ln.strip() for ln in raw.split("\n") if ln.strip()] or DEFAULT_COPY["intro"]
-    return {"tagline": tagline, "intro": intro}
-
-
-# ---------------------------------------------------------------- صاحبة المكان
-def owner_token() -> str:
-    return hmac.new(salt().encode("utf-8"), b"kan-hena-owner", hashlib.sha256).hexdigest()
-
-
-def is_owner() -> bool:
-    return hmac.compare_digest(request.cookies.get(OWNER_COOKIE, ""), owner_token())
-
-
-def _when(iso: str) -> str:
-    try:
-        dt = datetime.fromisoformat(iso)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        try:
-            from zoneinfo import ZoneInfo
-            dt = dt.astimezone(ZoneInfo("Africa/Cairo"))
-        except Exception:
-            dt = dt.astimezone(timezone(timedelta(hours=2)))
-        return dt.strftime("%d/%m %H:%M")
-    except Exception:
-        return iso
-
-
-def _owner_row(row) -> str:
-    kind_label, kind_emoji = KINDS.get(row["kind"], ("حكاية", "✨"))
-    mood_label, mood_emoji, _color = MOODS.get(row["mood"], ("—", "🤍", "#ccc"))
-    who = row["author"] or "مجهول"
-    rep = int(row["reports"])
-    flag = ' · <span class="flag">بلاغات: %d</span>' % rep if rep else ""
-    return (
-        '<div class="row"><div class="body">'
-        '<p class="txt">' + html.escape(row["text"]) + '</p>'
-        '<div class="meta">' + kind_emoji + " " + html.escape(kind_label)
-        + " · " + mood_emoji + " " + html.escape(mood_label)
-        + " · " + html.escape(who) + " · " + _when(row["created_at"]) + flag + "</div></div>"
-        '<form method="post" action="/owner/delete" '
-        'onsubmit="return confirm(\'متأكدة تمسحي الحكاية دي؟ مش هترجع تاني.\')">'
-        '<input type="hidden" name="id" value="' + str(row["id"]) + '">'
-        '<button class="del" type="submit">امسح</button></form></div>'
-    )
-
-
-def owner_html(message: str = "", bad: bool = False) -> str:
-    if not is_owner():
-        body = (
-            '<div class="card"><h2>الدخول</h2>'
-            '<form method="post" action="/owner/login">'
-            '<label for="pw">الباسورد</label>'
-            '<input id="pw" name="password" type="password" autocomplete="current-password" autofocus>'
-            '<button class="btn" type="submit">دخول</button></form>'
-            '<p class="note">الباسورد ده بتاعك إنتِ بس. لو نسيته، قوليلي وأنا أظبطه.</p></div>'
-        )
-        logout = ""
-    else:
-        conn = db()
-        reported = conn.execute(
-            "SELECT * FROM memories WHERE reports > 0 ORDER BY reports DESC, id DESC LIMIT 50"
-        ).fetchall()
-        latest = conn.execute("SELECT * FROM memories ORDER BY id DESC LIMIT 80").fetchall()
-        cp = site_copy()
-
-        rep_block = ""
-        if reported:
-            rep_block = (
-                '<div class="card"><h2>حكايات اتبلغ عنها <small>' + str(len(reported)) + '</small></h2>'
-                + "".join(_owner_row(r) for r in reported) + "</div>"
-            )
-        else:
-            rep_block = (
-                '<div class="card"><h2>حكايات اتبلغ عنها</h2>'
-                '<p class="note">مفيش بلاغات لحد دلوقتي. نضيفة 🤍</p></div>'
-            )
-
-        if latest:
-            list_block = "".join(_owner_row(r) for r in latest)
-        else:
-            list_block = '<p class="note">لسه مفيش حكايات على الخريطة.</p>'
-
-        body = (
-            rep_block
-            + '<div class="card"><h2>آخر الحكايات <small>' + str(len(latest)) + '</small></h2>'
-            + list_block + "</div>"
-            + '<div class="card"><h2>كلام الصفحة</h2>'
-            '<form method="post" action="/owner/copy">'
-            '<label for="tag">الجملة اللي تحت الاسم</label>'
-            '<input id="tag" name="tagline" type="text" value="' + html.escape(cp["tagline"]) + '" maxlength="60">'
-            '<label for="intro">كلام صفحة «إيه ده بالظبط؟» — كل سطر بيطلع فقرة</label>'
-            '<textarea id="intro" name="intro">' + html.escape("\n".join(cp["intro"])) + "</textarea>"
-            '<button class="btn" type="submit">احفظ الكلام</button></form>'
-            '<p class="note">التغيير بيظهر على الموقع على طول.</p></div>'
-        )
-        logout = '<form method="post" action="/owner/logout"><button class="logout" type="submit">اخرج</button></form>'
-
-    flash = ""
-    if message:
-        flash = '<div class="flash' + (" bad" if bad else "") + '">' + html.escape(message) + "</div>"
-    return (OWNER_PAGE
-            .replace("__LOGOUT__", logout)
-            .replace("__BODY__", flash + body))
-
-
-# ---------------------------------------------------------------- الصفحة
 PAGE = r"""<!DOCTYPE html>
 <html lang="ar-EG" dir="rtl" data-theme="night">
 <head>
@@ -757,6 +852,56 @@ PAGE = r"""<!DOCTYPE html>
   .submit:disabled{opacity:.45;box-shadow:none}
   .cancel{width:100%;margin-top:10px;padding:12px;font-size:14px;color:var(--ink-soft);font-weight:700}
 
+  input[type=url]{width:100%;border-radius:16px;border:1.5px solid var(--line);background:var(--panel);
+    padding:12px 14px;font-family:inherit;font-size:15px;color:var(--ink);margin-bottom:16px}
+  input[type=url]:focus{outline:2px solid rgba(192,95,60,.35);border-color:var(--clay)}
+  .voice-box{margin:0 0 16px}
+  .voice-rec{display:inline-flex;align-items:center;gap:8px;background:var(--panel);
+    border:1.5px dashed var(--line);border-radius:16px;padding:12px 16px;font-size:14px;
+    font-weight:700;color:var(--ink);font-family:inherit}
+  .voice-rec.recording{background:#FBE9E3;border-color:#F0CFC4;color:#A44E2F}
+  .voice-state{display:none;align-items:center;gap:10px;margin-top:10px;flex-wrap:wrap}
+  .rec-dot{width:10px;height:10px;border-radius:50%;background:#C0392B;animation:blink 1s infinite}
+  @keyframes blink{50%{opacity:.25}}
+  .voice-state audio{height:34px;max-width:190px}
+  .card-song{display:flex;align-items:center;gap:10px;background:var(--panel-soft);border-radius:16px;
+    padding:10px 14px;margin:0 0 10px;font-size:13.5px;font-weight:800;width:100%;text-align:start}
+  .card-song iframe{width:100%;border:0;border-radius:12px;display:block;margin-top:8px}
+  .song-wrap{width:100%}
+  .voice-card{display:flex;align-items:center;gap:10px;background:var(--panel-soft);
+    border-radius:16px;padding:8px 12px;margin:0 0 10px}
+  .voice-card button.play{width:36px;height:36px;border-radius:50%;background:var(--clay);color:#fff;
+    display:grid;place-items:center;font-size:14px;flex:0 0 auto}
+  .wave{display:flex;align-items:center;gap:3px;flex:1;height:26px}
+  .wave i{display:block;width:3px;border-radius:2px;background:var(--ink-soft);opacity:.45;
+    height:var(--h,40%)}
+  .voice-card.playing .wave i{animation:bar .9s ease-in-out infinite;animation-delay:var(--dl,0s);
+    background:var(--clay);opacity:.9}
+  @keyframes bar{50%{transform:scaleY(.4)}}
+  .voice-time{font-size:11.5px;color:var(--ink-soft);font-weight:700;flex:0 0 auto}
+  .mem-text.clamp{display:-webkit-box;-webkit-line-clamp:6;-webkit-box-orient:vertical;overflow:hidden}
+  .more{font-size:13px;font-weight:800;color:var(--clay);padding:4px 0 10px;display:block}
+  .share{background:var(--panel-soft);border-radius:12px;padding:8px 13px;font-size:12.5px;
+    font-weight:800;color:var(--ink)}
+  .photo-box{margin:0 0 6px}
+  .photo-add{display:inline-flex;align-items:center;gap:8px;background:var(--panel);
+    border:1.5px dashed var(--line);border-radius:16px;padding:12px 16px;font-size:14px;
+    font-weight:700;color:var(--ink);font-family:inherit}
+  .photo-prev{position:relative;border-radius:18px;overflow:hidden;border:1px solid var(--line)}
+  .photo-prev img{display:block;width:100%;max-height:220px;object-fit:cover}
+  .photo-del{position:absolute;top:8px;inset-inline-start:8px;background:rgba(0,0,0,.55);
+    color:#fff;border-radius:12px;padding:6px 12px;font-size:12px;font-weight:800}
+  .photo-hint{font-size:11.5px;color:var(--ink-soft);margin:6px 2px 16px}
+  .card-photo{width:100%;border-radius:18px;margin:0 0 12px;display:block;max-height:320px;
+    object-fit:cover;border:1px solid var(--line);background:var(--panel-soft)}
+  .lightbox{position:fixed;inset:0;z-index:1100;background:rgba(8,6,10,.94);display:none;
+    place-items:center;padding:16px}
+  .lightbox.open{display:grid;animation:pop .2s ease}
+  .lightbox img{max-width:100%;max-height:88vh;border-radius:14px;
+    box-shadow:0 20px 60px rgba(0,0,0,.6)}
+  .lightbox button{position:fixed;top:calc(14px + env(safe-area-inset-top));
+    inset-inline-end:14px;background:rgba(255,255,255,.18);color:#fff;border-radius:999px;
+    padding:9px 16px;font-size:13px;font-weight:800}
   #toast{position:fixed;left:50%;bottom:calc(150px + env(safe-area-inset-bottom));
     transform:translate(-50%,20px);z-index:1000;background:var(--ink);color:var(--bg);
     padding:12px 18px;border-radius:18px;font-size:13.5px;font-weight:700;max-width:88vw;
@@ -842,6 +987,10 @@ PAGE = r"""<!DOCTYPE html>
   <button class="sheet-close" id="sheetClose">اقفل</button>
   <div id="sheetBody"></div>
 </div>
+<div class="lightbox" id="lightbox">
+  <button id="lightboxClose">اقفل</button>
+  <img id="lightboxImg" alt="الصورة كبيرة">
+</div>
 <div id="toast"></div>
 
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
@@ -915,6 +1064,148 @@ PAGE = r"""<!DOCTYPE html>
     var y = Math.floor(d/365);
     return y === 1 ? 'من سنة' : 'من ' + y + ' سنين';
   }
+
+  var SONG_ICONS = {youtube:'🎬', spotify:'🎧', anghami:'🎶', soundcloud:'☁️'};
+
+  function waveBars(seed){
+    var out = '', n = 22;
+    for (var i = 0; i < n; i++) {
+      var v = Math.abs(Math.sin((seed + 1) * (i + 3) * 1.7));
+      var h = Math.round(22 + v * 70);
+      out += '<i style="--h:' + h + '%;--dl:' + (i * 0.045).toFixed(2) + 's"></i>';
+    }
+    return out;
+  }
+
+  function wrapLines(ctx, text, maxWidth, maxLines){
+    var words = text.split(/\s+/), lines = [], line = '';
+    for (var i = 0; i < words.length; i++) {
+      var test = line ? line + ' ' + words[i] : words[i];
+      if (ctx.measureText(test).width > maxWidth && line) {
+        lines.push(line); line = words[i];
+        if (lines.length === maxLines) { lines[maxLines - 1] = lines[maxLines - 1] + '…'; return lines; }
+      } else { line = test; }
+    }
+    if (line) lines.push(line);
+    return lines;
+  }
+
+  function roundRect(ctx, x, y, w, h, r){
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  function downloadBlob(blob){
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url; a.download = 'kan-hena-story.png';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function(){ URL.revokeObjectURL(url); }, 4000);
+    toast('الصورة نزلت 🤍 ابعتيها ستوري');
+  }
+
+  function makeStory(m){
+    var W = 1080, H = 1920;
+    var c = document.createElement('canvas');
+    c.width = W; c.height = H;
+    var x = c.getContext('2d');
+    var mood = MOODS[m.mood] || ['', '', '#C05F3C'];
+    var kind = KINDS[m.kind] || ['حكاية', '✨'];
+
+    var g = x.createLinearGradient(0, 0, W, H);
+    g.addColorStop(0, '#0B1226');
+    g.addColorStop(0.55, '#12203C');
+    g.addColorStop(1, '#1B2A4A');
+    x.fillStyle = g; x.fillRect(0, 0, W, H);
+
+    var rg = x.createRadialGradient(W * 0.78, 260, 20, W * 0.78, 260, 520);
+    rg.addColorStop(0, mood[2] + 'aa');
+    rg.addColorStop(1, 'rgba(0,0,0,0)');
+    x.fillStyle = rg; x.fillRect(0, 0, W, 900);
+
+    x.direction = 'rtl';
+    x.textAlign = 'right';
+    x.fillStyle = '#F6EFE4';
+    x.font = '800 74px "Baloo Bhaijaan 2", sans-serif';
+    x.fillText('كان هنا', W - 90, 190);
+    x.fillStyle = '#A7B3CC';
+    x.font = '600 34px "Baloo Bhaijaan 2", sans-serif';
+    x.fillText('حكايات على الخريطة', W - 90, 250);
+
+    x.font = '700 34px "Baloo Bhaijaan 2", sans-serif';
+    var chip = kind[1] + ' ' + kind[0];
+    var cw = x.measureText(chip).width + 60;
+    x.fillStyle = 'rgba(246,239,228,.12)';
+    roundRect(x, W - 90 - cw, 300, cw, 66, 33); x.fill();
+    x.fillStyle = '#F6EFE4';
+    x.fillText(chip, W - 120, 346);
+
+    x.font = '600 52px "Baloo Bhaijaan 2", sans-serif';
+    var lines = wrapLines(x, m.text, W - 180, 13);
+    var y = 480;
+    x.fillStyle = '#F6EFE4';
+    for (var i = 0; i < lines.length; i++) { x.fillText(lines[i], W - 90, y); y += 82; }
+
+    y += 34;
+    x.font = '700 36px "Baloo Bhaijaan 2", sans-serif';
+    var moodText = mood[1] + ' ' + mood[0];
+    var mw = x.measureText(moodText).width + 56;
+    x.fillStyle = mood[2];
+    roundRect(x, W - 90 - mw, y - 46, mw, 64, 32); x.fill();
+    x.fillStyle = '#12161F';
+    x.fillText(moodText, W - 118, y);
+
+    x.fillStyle = '#A7B3CC';
+    x.font = '600 32px "Baloo Bhaijaan 2", sans-serif';
+    x.fillText(m.author ? ('حكاية من ' + m.author) : 'حكاية من حد مجهول', W - 90, H - 190);
+    x.fillText('© 2026 Rawan Emad', W - 90, H - 120);
+    x.direction = 'ltr'; x.textAlign = 'left';
+    x.fillStyle = 'rgba(246,239,228,.5)';
+    x.font = '600 26px "Baloo Bhaijaan 2", sans-serif';
+    x.fillText('kan-hena.onrender.com', 90, H - 120);
+
+    c.toBlob(function(blob){
+      if (!blob) { toast('مش عارفين نعمل الصورة، جرّبي تاني.', true); return; }
+      var file = new File([blob], 'kan-hena-story.png', {type: 'image/png'});
+      if (navigator.canShare && navigator.canShare({files: [file]})) {
+        navigator.share({files: [file], title: 'كان هنا'}).catch(function(){ downloadBlob(blob); });
+      } else {
+        downloadBlob(blob);
+      }
+    }, 'image/png');
+  }
+
+  function shrinkPhoto(file, done){
+    var url = URL.createObjectURL(file);
+    var img = new Image();
+    img.onload = function(){
+      var max = 1200, w = img.naturalWidth, h = img.naturalHeight;
+      if (w > h && w > max) { h = Math.round(h * max / w); w = max; }
+      else if (h >= w && h > max) { w = Math.round(w * max / h); h = max; }
+      var c = document.createElement('canvas');
+      c.width = w; c.height = h;
+      c.getContext('2d').drawImage(img, 0, 0, w, h);
+      URL.revokeObjectURL(url);
+      try { done(c.toDataURL('image/jpeg', 0.8)); }
+      catch (e) { toast('الصورة مش راضية تتحمّل، جرّبي صورة تانية.', true); }
+    };
+    img.onerror = function(){
+      URL.revokeObjectURL(url);
+      toast('مش عارفين نقرا الصورة دي، جرّبي صورة تانية.', true);
+    };
+    img.src = url;
+  }
+
+  function openLightbox(src){
+    $('lightboxImg').src = src;
+    $('lightbox').classList.add('open');
+  }
+  $('lightbox').addEventListener('click', function(){ $('lightbox').classList.remove('open'); });
 
   function toast(msg, bad){
     var el = $('toast');
@@ -1025,16 +1316,87 @@ PAGE = r"""<!DOCTYPE html>
           '<span class="tagchip">' + kind[1] + ' ' + esc(kind[0]) + '</span>' +
           '<span class="ago">' + timeAgo(m.created_at) + '</span>' +
         '</div>' +
-        '<p class="mem-text">' + esc(m.text) + '</p>' +
+        (m.photo_url ? '<img class="card-photo" src="' + esc(m.photo_url) + '" alt="صورة الحكاية" loading="lazy" data-full="' + esc(m.photo_url) + '">' : '') +
+        '<p class="mem-text' + (m.text.length > 240 ? ' clamp' : '') + '" id="cardText">' + esc(m.text) + '</p>' +
+        (m.text.length > 240 ? '<button class="more" id="moreBtn">اقرا الباقي</button>' : '') +
+        (m.voice_url ?
+          '<div class="voice-card" id="voiceCard">' +
+            '<button class="play" type="button" aria-label="شغّل التسجيل">▶</button>' +
+            '<div class="wave">' + waveBars(m.id) + '</div>' +
+            '<span class="voice-time">0:00</span>' +
+          '</div>' : '') +
+        (m.song_url ?
+          (m.song_embed
+            ? '<div class="song-wrap"><button class="card-song" type="button" id="songBtn">' +
+                (SONG_ICONS[m.song_platform] || '🎵') + ' اسمع الأغنية اللي مع الحكاية</button></div>'
+            : '<a class="card-song" href="' + esc(m.song_url) + '" target="_blank" rel="noopener">' +
+                (SONG_ICONS[m.song_platform] || '🎵') + ' اسمعها على ' + esc(m.song_platform) + '</a>') : '') +
         '<div class="author"><span class="avatar">' + initial + '</span>' +
           '<span class="author-name">' + (m.author ? 'حكاية من ' + who : 'حكاية من حد مجهول') + '</span></div>' +
         '<div class="card-bottom">' +
           '<span class="mood-pill" style="background:' + mood[2] + '">' + mood[1] + ' ' + esc(mood[0]) + '</span>' +
           (nearLine ? '<span class="nearby">' + nearLine + '</span>' : '') +
         '</div>' +
-        '<div class="card-foot"><button class="link" id="reportBtn">فيها حاجة غلط؟</button></div>' +
+        '<div class="card-foot" style="justify-content:space-between">' +
+          '<button class="share" id="shareBtn">📸 اعملي ستوري</button>' +
+          '<button class="link" id="reportBtn">فيها حاجة غلط؟</button>' +
+        '</div>' +
         '<div class="place-note"><span>📍</span><span>المكان تقريبي على الحي، مش العنوان بالظبط — عشان خصوصية اللي كتب.</span></div>'
       );
+      var moreBtn = $('moreBtn');
+      if (moreBtn) {
+        moreBtn.addEventListener('click', function(){
+          var t = $('cardText');
+          var clamped = t.classList.toggle('clamp');
+          moreBtn.textContent = clamped ? 'اقرا الباقي' : 'اقفل الكلام';
+        });
+      }
+
+      var voiceCard = $('voiceCard');
+      if (voiceCard && m.voice_url) {
+        var audio = new Audio(m.voice_url);
+        var playBtn = voiceCard.querySelector('button.play');
+        var timeEl = voiceCard.querySelector('.voice-time');
+        var fmt = function(t){ t = Math.max(0, Math.floor(t || 0)); return Math.floor(t/60) + ':' + ('0' + (t%60)).slice(-2); };
+        playBtn.addEventListener('click', function(){
+          if (audio.paused) {
+            audio.play().then(function(){ voiceCard.classList.add('playing'); playBtn.textContent = '⏸'; })
+              .catch(function(){ toast('التسجيل مش راضي يشتغل. جرّبي تاني.', true); });
+          } else {
+            audio.pause(); voiceCard.classList.remove('playing'); playBtn.textContent = '▶';
+          }
+        });
+        audio.addEventListener('timeupdate', function(){
+          timeEl.textContent = fmt(audio.currentTime) + ' / ' + (isFinite(audio.duration) ? fmt(audio.duration) : '—');
+        });
+        audio.addEventListener('ended', function(){
+          voiceCard.classList.remove('playing'); playBtn.textContent = '▶'; timeEl.textContent = fmt(audio.duration);
+        });
+      }
+
+      var songBtn = $('songBtn');
+      if (songBtn && m.song_embed) {
+        songBtn.addEventListener('click', function(){
+          var wrap = songBtn.parentNode;
+          if (wrap.querySelector('iframe')) return;
+          var f = document.createElement('iframe');
+          f.src = m.song_embed;
+          f.loading = 'lazy';
+          f.allow = 'autoplay; encrypted-media; clipboard-write; picture-in-picture';
+          f.height = m.song_platform === 'spotify' ? 152 : (m.song_platform === 'soundcloud' ? 166 : 200);
+          f.style.width = '100%';
+          wrap.appendChild(f);
+          songBtn.style.display = 'none';
+        });
+      }
+
+      var shareBtn = $('shareBtn');
+      if (shareBtn) shareBtn.addEventListener('click', function(){ makeStory(m); });
+
+      var cardPhoto = sheetBody.querySelector('.card-photo');
+      if (cardPhoto) {
+        cardPhoto.addEventListener('click', function(){ openLightbox(cardPhoto.getAttribute('data-full')); });
+      }
       $('reportBtn').addEventListener('click', function(){ reportMemory(m); });
     }, 220);
   }
@@ -1116,10 +1478,32 @@ PAGE = r"""<!DOCTYPE html>
     openSheet(
       '<h2>إيه اللي حصل هنا؟</h2>' +
       '<p class="lead">اكتب سطر أو اتنين، كأنك بتحكي لصاحبك. مفيش أسماء ولا تفاصيل تعرّف حد.</p>' +
-      '<textarea id="memText" maxlength="300" placeholder="مثال: أول مرة ركبت المترو لوحدي، ووقفت أتفرج على الخريطة ربع ساعة."></textarea>' +
-      '<div class="count-row"><span>سطرين يكفّوا 🤍</span><span id="charCount" dir="ltr">0 / 300</span></div>' +
+      '<textarea id="memText" placeholder="مثال: أول مرة ركبت المترو لوحدي، ووقفت أتفرج على الخريطة ربع ساعة."></textarea>' +
+      '<div class="count-row"><span>اكتب براحتك، مفيش حد للطول 🤍</span><span id="charCount" dir="ltr">0 كلمة</span></div>' +
       '<p class="label">نوع الحكاية</p><div class="chips" id="kindChips">' + kindChips + '</div>' +
       '<p class="label">كان إحساسك إيه؟</p><div class="chips" id="moodChips">' + moodChips + '</div>' +
+      '<p class="label">في صورة تحبيها مع الحكاية؟ <small>اختياري</small></p>' +
+      '<div class="photo-box">' +
+        '<input type="file" id="photoInput" accept="image/*" hidden>' +
+        '<button type="button" class="photo-add" id="photoAdd">📷 زوّدي صورة</button>' +
+        '<div class="photo-prev" id="photoPrev" style="display:none">' +
+          '<img id="photoPrevImg" alt="الصورة اللي هتنزل مع الحكاية">' +
+          '<button type="button" class="photo-del" id="photoDel">امسحيها</button>' +
+        '</div>' +
+      '</div>' +
+      '<p class="photo-hint">بنصغّرها لوحدنا عشان تبقى خفيفة على النت 🤍</p>' +
+      '<p class="label">في أغنية بتفكّرك بالمكان؟ <small>اختياري</small></p>' +
+      '<input type="url" id="songInput" inputmode="url" dir="ltr" placeholder="الصق لينك من يوتيوب أو سبوتيفاي أو أنغامي أو ساوند كلاود">' +
+      '<p class="label">تحبي تسيبي صوتك؟ <small>اختياري · لحد ٣٠ ثانية</small></p>' +
+      '<div class="voice-box">' +
+        '<button type="button" class="voice-rec" id="voiceRec">🎙️ ابدأ التسجيل</button>' +
+        '<div class="voice-state" id="voiceState">' +
+          '<span class="rec-dot" id="recDot"></span>' +
+          '<span class="voice-time" id="voiceTime">0:00</span>' +
+          '<audio id="voiceAudio" controls></audio>' +
+          '<button type="button" class="photo-del" id="voiceDel">امسحيها</button>' +
+        '</div>' +
+      '</div>' +
       '<p class="label">الحكاية تبقى باسمك؟ <small>الاختيار ليك</small></p>' +
       '<div class="chips" id="whoChips">' +
         '<button class="chip on" data-who="anon">من غير اسم 🤍</button>' +
@@ -1132,15 +1516,110 @@ PAGE = r"""<!DOCTYPE html>
       '<button class="cancel" id="formCancel">سيبه دلوقتي</button>'
     );
 
-    var state = {kind:null, mood:null, anon:true};
+    var state = {kind:null, mood:null, anon:true, photo:'', voice:''};
+    var fileInput = $('photoInput'), photoAdd = $('photoAdd');
+    var photoPrev = $('photoPrev'), photoPrevImg = $('photoPrevImg');
+
+    photoAdd.addEventListener('click', function(){ fileInput.click(); });
+    fileInput.addEventListener('change', function(){
+      var f = fileInput.files && fileInput.files[0];
+      if (!f) return;
+      if (f.size > 12 * 1024 * 1024) {
+        toast('الصورة كبيرة أوي 🤍 جرّبي صورة أصغر.', true);
+        fileInput.value = '';
+        return;
+      }
+      photoAdd.textContent = 'بنجهّز الصورة…';
+      shrinkPhoto(f, function(dataUrl){
+        state.photo = dataUrl;
+        photoPrevImg.src = dataUrl;
+        photoPrev.style.display = 'block';
+        photoAdd.style.display = 'none';
+        photoAdd.textContent = '📷 زوّدي صورة';
+      });
+    });
+    // ------- التسجيل الصوتي -------
+    var voiceRec = $('voiceRec'), voiceState = $('voiceState'), voiceTime = $('voiceTime');
+    var voiceAudio = $('voiceAudio'), recDot = $('recDot');
+    var recorder = null, chunks = [], recTimer = null, recStart = 0;
+
+    function stopRecTimer(){ if (recTimer) { clearInterval(recTimer); recTimer = null; } }
+    function resetVoice(){
+      state.voice = '';
+      stopRecTimer();
+      voiceState.style.display = 'none';
+      recDot.style.display = 'none';
+      voiceAudio.removeAttribute('src');
+      voiceRec.textContent = '🎙️ ابدأ التسجيل';
+      voiceRec.classList.remove('recording');
+      voiceTime.textContent = '0:00';
+    }
+
+    voiceRec.addEventListener('click', function(){
+      if (recorder && recorder.state === 'recording') { recorder.stop(); return; }
+      if (!navigator.mediaDevices || !window.MediaRecorder) {
+        toast('المتصفح ده مش بيسجّل صوت. جرّبي من كروم أو سفاري 🤍', true);
+        return;
+      }
+      navigator.mediaDevices.getUserMedia({audio: true}).then(function(stream){
+        chunks = [];
+        var opts = {audioBitsPerSecond: 32000};
+        if (window.MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported('audio/webm;codecs=opus')) {
+          opts.mimeType = 'audio/webm;codecs=opus';
+        }
+        recorder = new MediaRecorder(stream, opts);
+        recorder.ondataavailable = function(e){ if (e.data && e.data.size) chunks.push(e.data); };
+        recorder.onstop = function(){
+          stream.getTracks().forEach(function(t){ t.stop(); });
+          stopRecTimer();
+          var blob = new Blob(chunks, {type: recorder.mimeType || 'audio/webm'});
+          voiceRec.classList.remove('recording');
+          recDot.style.display = 'none';
+          if (blob.size > 2.5 * 1024 * 1024) {
+            toast('التسجيل كبير شوية 🤍 جرّبي تسجيل أقصر.', true);
+            resetVoice();
+            return;
+          }
+          var fr = new FileReader();
+          fr.onload = function(){
+            state.voice = fr.result;
+            voiceAudio.src = state.voice;
+            voiceState.style.display = 'flex';
+            voiceRec.textContent = '🎙️ سجّلي تاني';
+          };
+          fr.readAsDataURL(blob);
+        };
+        recorder.start();
+        recStart = Date.now();
+        voiceRec.textContent = '⏹️ خلاص كفاية';
+        voiceRec.classList.add('recording');
+        voiceState.style.display = 'flex';
+        recDot.style.display = 'inline-block';
+        recTimer = setInterval(function(){
+          var secs = Math.floor((Date.now() - recStart) / 1000);
+          voiceTime.textContent = '0:' + String(secs).padStart(2, '0');
+          if (secs >= 30 && recorder && recorder.state === 'recording') recorder.stop();
+        }, 200);
+      }).catch(function(){
+        toast('مش عارفين نوصل للمايك. اتأكدي إنك سمحتي بالتسجيل 🤍', true);
+      });
+    });
+    $('voiceDel').addEventListener('click', resetVoice);
+
+    $('photoDel').addEventListener('click', function(){
+      state.photo = '';
+      fileInput.value = '';
+      photoPrev.style.display = 'none';
+      photoAdd.style.display = 'inline-flex';
+    });
     var ta = $('memText'), counter = $('charCount'), submit = $('submitBtn');
     var nameWrap = $('nameWrap'), nameInput = $('authorName');
 
     function refresh(){
       var len = ta.value.trim().length;
+      var words = ta.value.trim() ? ta.value.trim().split(/\s+/).length : 0;
       var named = !state.anon && nameInput.value.trim().length < 2;
-      counter.textContent = len + ' / 300';
-      counter.style.color = len > 280 ? '#A44E2F' : '';
+      counter.textContent = words + ' كلمة';
       submit.disabled = !(len >= 3 && state.kind && state.mood) || named;
     }
 
@@ -1180,7 +1659,10 @@ PAGE = r"""<!DOCTYPE html>
         body: JSON.stringify({
           lat: picked.lat, lon: picked.lon, text: ta.value.trim(),
           kind: state.kind, mood: state.mood,
-          anon: state.anon, author: state.anon ? '' : nameInput.value.trim()
+          anon: state.anon, author: state.anon ? '' : nameInput.value.trim(),
+          photo: state.photo || '',
+          song: ($('songInput') && $('songInput').value.trim()) || '',
+          voice: state.voice || ''
         })
       }).then(function(r){ return r.json().then(function(j){ return {ok:r.ok, body:j}; }); })
         .then(function(res){
@@ -1252,6 +1734,140 @@ PAGE = r"""<!DOCTYPE html>
 """
 
 
+# ---------------------------------------------------------------- كلام الصفحة
+DEFAULT_COPY = {
+    "tagline": "حكايات على الخريطة",
+    "intro": [
+        "خريطة مش بتاعة أماكن… خريطة بتاعة حكايات.",
+        "كل حتة في البلد دي شافت حاجة: أول مرة تركب المترو لوحده، أول لقمة كشري بعد يوم طويل، ضحكة على السلم، دمعة في المحطة، كلمة حد قالها ومشيت.",
+        "هنا بتحط حكايتك على المكان اللي حصلت فيه، وتقرا حكايات اللي عدّوا قبلك. عشان تعرف إنك مش أول واحد حصل له حاجة في المكان ده.",
+        "دوس على الخريطة في أي حتة، اكتب سطرين، وخلاص 🤍",
+    ],
+}
+
+
+def get_meta(key: str, default: str = "") -> str:
+    row = db().execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def set_meta(key: str, value: str) -> None:
+    conn = db()
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (key, value),
+    )
+    conn.commit()
+
+
+def site_copy() -> dict:
+    tagline = get_meta("tagline", "").strip() or DEFAULT_COPY["tagline"]
+    raw = get_meta("intro", "")
+    intro = [ln.strip() for ln in raw.split("\n") if ln.strip()] or DEFAULT_COPY["intro"]
+    return {"tagline": tagline, "intro": intro}
+
+
+# ---------------------------------------------------------------- صاحبة المكان
+def owner_token() -> str:
+    return hmac.new(salt().encode("utf-8"), b"kan-hena-owner", hashlib.sha256).hexdigest()
+
+
+def is_owner() -> bool:
+    return hmac.compare_digest(request.cookies.get(OWNER_COOKIE, ""), owner_token())
+
+
+def _when(iso: str) -> str:
+    try:
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        try:
+            from zoneinfo import ZoneInfo
+            dt = dt.astimezone(ZoneInfo("Africa/Cairo"))
+        except Exception:
+            dt = dt.astimezone(timezone(timedelta(hours=2)))
+        return dt.strftime("%d/%m %H:%M")
+    except Exception:
+        return iso
+
+
+def _owner_row(row) -> str:
+    kind_label, kind_emoji = KINDS.get(row["kind"], ("حكاية", "✨"))
+    mood_label, mood_emoji, _color = MOODS.get(row["mood"], ("—", "🤍", "#ccc"))
+    who = row["author"] or "مجهول"
+    rep = int(row["reports"])
+    flag = ' · <span class="flag">بلاغات: %d</span>' % rep if rep else ""
+    thumb = ""
+    if row["photo"]:
+        thumb = ('<a class="thumb" href="/photo/%d" target="_blank" rel="noopener">'
+                 '<img src="/photo/%d" alt="صورة الحكاية" loading="lazy"></a>') % (row["id"], row["id"])
+    return (
+        '<div class="row">' + thumb + '<div class="body">'
+        '<p class="txt">' + html.escape(row["text"]) + '</p>'
+        '<div class="meta">' + kind_emoji + " " + html.escape(kind_label)
+        + " · " + mood_emoji + " " + html.escape(mood_label)
+        + " · " + html.escape(who) + " · " + _when(row["created_at"]) + flag + "</div></div>"
+        '<form method="post" action="/owner/delete" '
+        'onsubmit="return confirm(\'متأكدة تمسحي الحكاية دي؟ مش هترجع تاني.\')">'
+        '<input type="hidden" name="id" value="' + str(row["id"]) + '">'
+        '<button class="del" type="submit">امسح</button></form></div>'
+    )
+
+
+def owner_html(message: str = "", bad: bool = False) -> str:
+    if not is_owner():
+        body = (
+            '<div class="card"><h2>الدخول</h2>'
+            '<form method="post" action="/owner/login">'
+            '<label for="pw">الباسورد</label>'
+            '<input id="pw" name="password" type="password" autocomplete="current-password" autofocus>'
+            '<button class="btn" type="submit">دخول</button></form>'
+            '<p class="note">الباسورد ده بتاعك إنتِ بس. لو نسيته، قوليلي وأنا أظبطه.</p></div>'
+        )
+        logout = ""
+    else:
+        conn = db()
+        reported = conn.execute(
+            "SELECT * FROM memories WHERE reports > 0 ORDER BY reports DESC, id DESC LIMIT 50"
+        ).fetchall()
+        latest = conn.execute("SELECT * FROM memories ORDER BY id DESC LIMIT 80").fetchall()
+        cp = site_copy()
+
+        if reported:
+            rep_block = (
+                '<div class="card"><h2>حكايات اتبلغ عنها <small>' + str(len(reported)) + '</small></h2>'
+                + "".join(_owner_row(r) for r in reported) + "</div>"
+            )
+        else:
+            rep_block = (
+                '<div class="card"><h2>حكايات اتبلغ عنها</h2>'
+                '<p class="note">مفيش بلاغات لحد دلوقتي. نضيفة 🤍</p></div>'
+            )
+
+        list_block = "".join(_owner_row(r) for r in latest) if latest else '<p class="note">لسه مفيش حكايات على الخريطة.</p>'
+
+        body = (
+            rep_block
+            + '<div class="card"><h2>آخر الحكايات <small>' + str(len(latest)) + '</small></h2>'
+            + list_block + "</div>"
+            + '<div class="card"><h2>كلام الصفحة</h2>'
+            '<form method="post" action="/owner/copy">'
+            '<label for="tag">الجملة اللي تحت الاسم</label>'
+            '<input id="tag" name="tagline" type="text" value="' + html.escape(cp["tagline"]) + '" maxlength="60">'
+            '<label for="intro">كلام صفحة «إيه ده بالظبط؟» — كل سطر بيطلع فقرة</label>'
+            '<textarea id="intro" name="intro">' + html.escape("\n".join(cp["intro"])) + "</textarea>"
+            '<button class="btn" type="submit">احفظ الكلام</button></form>'
+            '<p class="note">التغيير بيظهر على الموقع على طول.</p></div>'
+        )
+        logout = '<form method="post" action="/owner/logout"><button class="logout" type="submit">اخرج</button></form>'
+
+    flash = ""
+    if message:
+        flash = '<div class="flash' + (" bad" if bad else "") + '">' + html.escape(message) + "</div>"
+    return (OWNER_PAGE
+            .replace("__LOGOUT__", logout)
+            .replace("__BODY__", flash + body))
+
 
 @app.get("/owner")
 def owner_page():
@@ -1297,6 +1913,10 @@ def owner_delete():
     except ValueError:
         return redirect("/owner")
     conn = db()
+    row = conn.execute("SELECT photo, voice FROM memories WHERE id=?", (memory_id,)).fetchone()
+    if row is not None:
+        drop_photo(row["photo"])
+        drop_file(VOICE_DIR, row["voice"])
     conn.execute("DELETE FROM memories WHERE id=?", (memory_id,))
     conn.commit()
     return redirect("/owner?m=deleted")
